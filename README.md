@@ -257,3 +257,36 @@ How I measured: Recorded `time.time()` on the client before sending and at the f
 **Caveats**
 - There is no time measurement for loading the tokenizer, which is included in ④ (request time).
 - Clock skew between Mac and Modal.
+
+### M3 — Concurrent benchmarking
+
+Setup: 24 fixed prompts (8 short / 8 medium / 8 long), max_tokens=128, greedy. Single container, no batching optimization (max_containers=1). Three runs with concurrency 1, 4, 8.
+
+**Results**
+
+| Metric | c=1 | c=4 | c=8 |
+|--------|-----|-----|-----|
+| Successful requests | 24/24 | 24/24 | 24/24 |
+| Latency p50 | 8.00 s | 30.54 s | 49.13 s |
+| Latency p99 | 8.54 s | 33.18 s | 65.45 s |
+| Latency max | 8.54 s | 33.20 s | 65.54 s |
+| req/s | 0.137 | 0.142 | 0.141 |
+| System throughput (output tok/s) | 15.5 | 16.0 | 15.9 |
+| Decode speed (per-request tok/s) | 16.3 | 16.3 | 16.2 |
+| TTFT | N/A | N/A | N/A |
+
+The req/s stats stays flat across different concurrency since the bottleneck is the number of containers, which is set to 1 intentionally in this benchmark testing.
+
+The latency metrics grows linearly as the c goes up, since most of the requests are queuing to be run in the container.
+
+The decode speed is the same (~16.3 token/s) because the decode phase would be the same for the model regardless of the concurrency.
+
+**Metric definitions**
+- `req/s` is calculated by dividing total successful requests by the wall time.
+- `system throughput` is calculated by dividing successful requests' total token numbers by the wall time, measuring the server side's capability.
+- `decode speed` is calculated by the average of the output tokens per second, which is measuring the user-perceived speed.
+- `latency` is calculated by the time from the request sent to response received, and does not include client-side semaphore wait.
+
+**Caveats**
+- n=24 per run. p99 falls between the 23rd and 24th value (≈ max) — with only 24 samples, p99 is not statistically meaningful on its own. Plan: increase sample size in M4 by running multiple rounds per concurrency.
+- TTFT is not available because the endpoint is not streaming. Deferred to M4 (vLLM supports streaming natively).
