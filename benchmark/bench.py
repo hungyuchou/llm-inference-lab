@@ -17,34 +17,81 @@ def load_prompts(path):
     return prompts
     
 
-async def send_one(client, url, prompt_row, max_tokens, sem):
+async def send_one(client, url, prompt_row, max_tokens, sem, tag):
 
     async with sem:
         try:
             start = time.perf_counter()
-            resp = await client.post(url, json={'prompt': prompt_row['prompt'], 'max_tokens': max_tokens})
-            latency = time.perf_counter() - start
 
-            if resp.status_code != 200:
-                print(f"Error for prompt ID {prompt_row['id']}: {resp.status_code} - {resp.text}")
+            if tag == 'baseline':
+
+                resp = await client.post(url, json={'prompt': prompt_row['prompt'], 'max_tokens': max_tokens})
+                
+                latency = time.perf_counter() - start
+
+                if resp.status_code != 200:
+                    print(f"Error for prompt ID {prompt_row['id']}: {resp.status_code} - {resp.text}")
+                    return {
+                        'id': prompt_row['id'],
+                        'category': prompt_row['category'],
+                        'status': resp.status_code,
+                        'latency': latency,
+                        'error': resp.text
+                    }
+                
+                print('Cold start flag for prompt ID ', prompt_row['id'], ':', resp.json().get('cold_start', 'N/A'), 'Output tokens: ', resp.json().get('output_tokens', 'N/A'))
+
                 return {
                     'id': prompt_row['id'],
                     'category': prompt_row['category'],
                     'status': resp.status_code,
                     'latency': latency,
-                    'error': resp.text
-                }
-            
-            print('Cold start flag for prompt ID ', prompt_row['id'], ':', resp.json().get('cold_start', 'N/A'), 'Output tokens: ', resp.json().get('output_tokens', 'N/A'))
+                    **resp.json()}
 
-            return {
-                'id': prompt_row['id'],
-                'category': prompt_row['category'],
-                'status': resp.status_code,
-                'latency': latency,
-                **resp.json()}
-        
+
+            elif tag == 'vllm':
+
+                async with client.stream("POST", url, json={'prompt': prompt_row['prompt'], 'max_tokens': max_tokens}) as resp:
+
+                    if resp.status_code != 200:
+                        print(f"Error for prompt ID {prompt_row['id']}: {resp.status_code} - {resp.text}")
+                        return {
+                            'id': prompt_row['id'],
+                            'category': prompt_row['category'],
+                            'status': resp.status_code,
+                            'latency': latency,
+                            'error': resp.text
+                        }
+
+                    ttft = None
+                    final = None
+                    async for line in resp.aiter_lines():
+                        if not line.strip():
+                            continue
+                        chunk = json.loads(line)
+                        
+                        if ttft is None:
+                            ttft = time.perf_counter() - start
+
+                        if "response" in chunk:
+                            final = chunk
+                    
+                    response_json = final if final else {}
+
+                    print('Cold start flag for prompt ID ', prompt_row['id'], ':', response_json.get('cold_start', 'N/A'), 'Output tokens: ', response_json.get('output_tokens', 'N/A'))
+
+                latency = time.perf_counter() - start
+
+                return {
+                    'id': prompt_row['id'],
+                    'category': prompt_row['category'],
+                    'status': resp.status_code,
+                    'latency': latency,
+                    'ttft': ttft,
+                    **response_json}
+
         except httpx.HTTPError as e:
+
             print(f"HTTP error for prompt ID {prompt_row['id']}: {e}")
             return {
                 'id': prompt_row['id'],
@@ -54,19 +101,19 @@ async def send_one(client, url, prompt_row, max_tokens, sem):
                 'error': str(e)
             }
     
-async def run(url, prompts, concurrency, max_tokens):
+async def run(url, prompts, concurrency, max_tokens, tag):
 
     MODAL_KEY = os.environ["MODAL_KEY"]
     MODAL_SECRET = os.environ["MODAL_SECRET"]
 
     async with httpx.AsyncClient(headers={"MODAL-KEY": MODAL_KEY, "MODAL-SECRET": MODAL_SECRET}, follow_redirects=True, timeout=300) as client:
 
-        warmup_result = await send_one(client, url, prompts[0], max_tokens, asyncio.Semaphore(concurrency))
+        warmup_result = await send_one(client, url, prompts[0], max_tokens, asyncio.Semaphore(concurrency), tag)
         print('Warmup request\'s Status: ', warmup_result['status'], 'Cold Start: ', warmup_result.get('cold_start', 'N/A'), 'Output tokens: ', warmup_result.get('output_tokens', 'N/A'))
 
         sem = asyncio.Semaphore(concurrency)
         wall_start = time.perf_counter()
-        results = await asyncio.gather(*[send_one(client, url, row, max_tokens, sem) for row in prompts])
+        results = await asyncio.gather(*[send_one(client, url, row, max_tokens, sem, tag) for row in prompts])
         wall = time.perf_counter() - wall_start
 
     return results, wall
@@ -98,7 +145,10 @@ def compute_metrics(results, wall):
 
     decode_tokens_per_second = sum(speeds) / len(speeds) if speeds else None
 
-    TTFT = None
+    ttfts = [x['ttft'] for x in updated_results if x.get('ttft') is not None]
+    TTFT = statistics.median(ttfts) if ttfts else None
+
+    # TTFT = None
 
     return {
 
@@ -129,7 +179,7 @@ def main():
     args = parser.parse_args()
 
     prompts = load_prompts(args.prompts)
-    results, wall = asyncio.run(run(args.url, prompts, args.concurrency, args.max_tokens))
+    results, wall = asyncio.run(run(args.url, prompts, args.concurrency, args.max_tokens, args.tag))
 
     metrics = compute_metrics(results, wall)
     meta = {"tag": args.tag, "concurrency": args.concurrency, "max_tokens": args.max_tokens}
