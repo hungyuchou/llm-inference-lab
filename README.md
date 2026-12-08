@@ -290,3 +290,44 @@ The decode speed is the same (~16.3 token/s) because the decode phase would be t
 **Caveats**
 - n=24 per run. p99 falls between the 23rd and 24th value (≈ max) — with only 24 samples, p99 is not statistically meaningful on its own. Plan: increase sample size in M4 by running multiple rounds per concurrency.
 - TTFT is not available because the endpoint is not streaming. Deferred to M4 (vLLM supports streaming natively).
+
+### M4 — vLLM: continuous batching on a single GPU
+
+Setup: Replaced HuggingFace Transformers with vLLM (v0.21.0) `AsyncLLMEngine` on the same L4 GPU, same 24 prompts, max_tokens=128, greedy. Added `@modal.concurrent(max_inputs=32)` to allow concurrent request handling. Streaming response enabled for TTFT measurement.
+
+In M3, the baseline served requests sequentially, hence req/s stayed flat at 0.14 because HF Transformers processes one request at a time. I replaced the serving layer with vLLM to enable batching within a single container.
+
+**Baseline vs vLLM**
+
+| Metric | Baseline c=1 | vLLM c=1 | vLLM c=4 | vLLM c=8 | vLLM c=16 | vLLM c=32 |
+|--------|-------------|----------|----------|----------|-----------|-----------|
+| req/s | 0.14 | 0.14 | 0.47 | 0.96 | 1.44 | 2.45 |
+| p50 latency | 8.00 s | 7.87 s | 8.25 s | 7.98 s | 8.17 s | 9.56 s |
+| p99 latency | 8.54 s | 8.77 s | 9.63 s | 8.69 s | 8.77 s | 9.77 s |
+| System throughput (tok/s) | 15.5 | 15.7 | 53.7 | 109.2 | 163.4 | 283.5 |
+| Decode speed (tok/s) | 16.3 | 17.2 | 15.8 | 16.8 | 16.4 | 14.7 |
+| TTFT | N/A | 0.62 s | 0.53 s | 0.50 s | 0.98 s | 1.11 s |
+
+![vLLM vs Baseline stats](benchmark/results/vllm_vs_baseline.png)
+
+**Interpretations**
+
+1. **req/s slows down at c=32**: the GPU must run attention over 32 active KV caches per decode step, which increases per-step compute. The system throughput still grows (283 tokens/s vs 163 at c=16), but the gain is sublinear as the GPU is approaching saturation, and each request's decode step takes slightly longer as it competes for compute with more concurrent sequences.
+
+2. **Decode speed is unchanged**: Per-request decode speed (~16 tok/s) stays roughly constant because each request still performs the same work per token. Batching lets the GPU serve multiple requests in parallel, which increases system throughput, but does not change the per-sequence computation. The slight drop at c=32 (14.7 tok/s) reflects increased contention as 32 sequences compete for GPU compute per decode step.
+
+3. **TTFT increases when concurrency is high**: TTFT measures the time until the first token is generated, which is dominated by the prefill stage. Prefill is compute-bound, and it processes all input tokens at once. At c=32, multiple requests compete for the same compute budget, so each request waits longer before its prefill completes. The increase from 0.5s (c=8) to 1.1s (c=32) reflects this situation.
+
+**Key finding: `@modal.concurrent` is required**
+
+Before adding `@modal.concurrent`, although concurrency was iterated during script running, the req/s is still flat at 0.14 (for c = 4 & 8.) I further notice that Modal serialized requests at the container level as well. Once enabled this parameter, continuous batching kicked in.
+
+**Why vLLM is running faster than the baseline?**
+
+1. Continuous batching: the baseline runs one request to completion before starting the next. vLLM interleaves decode steps from multiple requests in the same GPU cycle, so req/s grows with concurrency instead of staying flat.
+
+2. PagedAttention: KV cache is allocated in non-contiguous pages instead of reserved as one contiguous block per sequence. This reduces memory fragmentation, allowing more concurrent sequences to fit in the same 7.8 GB of available KV cache memory (calculated in M2.1).
+
+**Caveats**
+- vLLM version is 0.21.0.
+- TTFT time is measured on the client side which includes the network time.
